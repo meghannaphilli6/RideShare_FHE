@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import { FHE, euint32, ebool } from "@fhevm/solidity/lib/FHE.sol";
+import { SepoliaConfig } from "@fhevm/solidity/config/ZamaConfig.sol";
+
+contract RideShare_FHE is SepoliaConfig {
+    struct EncryptedRide {
+        uint256 rideId;
+        address driver;
+        euint32 encryptedPickupLocation;
+        euint32 encryptedDropoffLocation;
+        euint32 encryptedSeatsAvailable;
+        euint32 encryptedTimeWindow;
+        uint256 timestamp;
+    }
+
+    struct RideRequest {
+        uint256 requestId;
+        address passenger;
+        uint256 rideId;
+        euint32 encryptedSeatsRequested;
+        euint32 encryptedPriceOffer;
+        uint256 timestamp;
+    }
+
+    struct RideMatch {
+        string pickup;
+        string dropoff;
+        uint32 price;
+        bool isConfirmed;
+    }
+
+    uint256 public rideCount;
+    uint256 public requestCount;
+    mapping(uint256 => EncryptedRide) public rides;
+    mapping(uint256 => RideRequest) public requests;
+    mapping(uint256 => RideMatch) public matches;
+    mapping(uint256 => uint256) private requestToRideId;
+
+    event RidePosted(uint256 indexed rideId, address indexed driver);
+    event RideRequested(uint256 indexed requestId, uint256 indexed rideId);
+    event RideMatched(uint256 indexed requestId, uint256 indexed rideId);
+
+    modifier onlyDriver(uint256 rideId) {
+        require(msg.sender == rides[rideId].driver, "Not driver");
+        _;
+    }
+
+    modifier onlyPassenger(uint256 requestId) {
+        require(msg.sender == requests[requestId].passenger, "Not passenger");
+        _;
+    }
+
+    function postEncryptedRide(
+        euint32 pickupLocation,
+        euint32 dropoffLocation,
+        euint32 seatsAvailable,
+        euint32 timeWindow
+    ) public {
+        rideCount += 1;
+        uint256 newId = rideCount;
+
+        rides[newId] = EncryptedRide({
+            rideId: newId,
+            driver: msg.sender,
+            encryptedPickupLocation: pickupLocation,
+            encryptedDropoffLocation: dropoffLocation,
+            encryptedSeatsAvailable: seatsAvailable,
+            encryptedTimeWindow: timeWindow,
+            timestamp: block.timestamp
+        });
+
+        emit RidePosted(newId, msg.sender);
+    }
+
+    function requestEncryptedRide(
+        uint256 rideId,
+        euint32 seatsRequested,
+        euint32 priceOffer
+    ) public {
+        requestCount += 1;
+        uint256 newRequestId = requestCount;
+
+        requests[newRequestId] = RideRequest({
+            requestId: newRequestId,
+            passenger: msg.sender,
+            rideId: rideId,
+            encryptedSeatsRequested: seatsRequested,
+            encryptedPriceOffer: priceOffer,
+            timestamp: block.timestamp
+        });
+
+        emit RideRequested(newRequestId, rideId);
+    }
+
+    function matchRide(uint256 requestId) public onlyDriver(requests[requestId].rideId) {
+        uint256 rideId = requests[requestId].rideId;
+        
+        bytes32[] memory ciphertexts = new bytes32[](5);
+        ciphertexts[0] = FHE.toBytes32(rides[rideId].encryptedPickupLocation);
+        ciphertexts[1] = FHE.toBytes32(rides[rideId].encryptedDropoffLocation);
+        ciphertexts[2] = FHE.toBytes32(rides[rideId].encryptedSeatsAvailable);
+        ciphertexts[3] = FHE.toBytes32(requests[requestId].encryptedSeatsRequested);
+        ciphertexts[4] = FHE.toBytes32(requests[requestId].encryptedPriceOffer);
+
+        uint256 reqId = FHE.requestDecryption(ciphertexts, this.confirmMatch.selector);
+        requestToRideId[reqId] = requestId;
+    }
+
+    function confirmMatch(
+        uint256 requestId,
+        bytes memory cleartexts,
+        bytes memory proof
+    ) public {
+        uint256 originalRequestId = requestToRideId[requestId];
+        require(originalRequestId != 0, "Invalid request");
+
+        FHE.checkSignatures(requestId, cleartexts, proof);
+
+        (string memory pickup, 
+         string memory dropoff, 
+         uint32 availableSeats, 
+         uint32 requestedSeats, 
+         uint32 price) = abi.decode(cleartexts, (string, string, uint32, uint32, uint32));
+
+        require(requestedSeats <= availableSeats, "Not enough seats");
+
+        matches[originalRequestId] = RideMatch({
+            pickup: pickup,
+            dropoff: dropoff,
+            price: price,
+            isConfirmed: true
+        });
+
+        emit RideMatched(originalRequestId, requests[originalRequestId].rideId);
+    }
+
+    function calculateDynamicPrice(
+        euint32 basePrice,
+        euint32 demandFactor,
+        euint32 distanceFactor
+    ) public pure returns (euint32) {
+        euint32 adjustedPrice = FHE.mul(basePrice, demandFactor);
+        return FHE.mul(adjustedPrice, distanceFactor);
+    }
+
+    function getMatchDetails(uint256 requestId) public view onlyPassenger(requestId) returns (
+        string memory pickup,
+        string memory dropoff,
+        uint32 price,
+        bool isConfirmed
+    ) {
+        RideMatch storage m = matches[requestId];
+        return (m.pickup, m.dropoff, m.price, m.isConfirmed);
+    }
+
+    function getRideTimestamp(uint256 rideId) public view returns (uint256) {
+        return rides[rideId].timestamp;
+    }
+
+    function getRequestTimestamp(uint256 requestId) public view returns (uint256) {
+        return requests[requestId].timestamp;
+    }
+}
